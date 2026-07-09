@@ -123,6 +123,14 @@ public class CursorBuiltInMicrogestureUIActivator : MonoBehaviour
         }
     }
 
+    private void Start()
+    {
+        if (MouseManager.Instance.Cursor != null)
+        {
+            cursorRect = MouseManager.Instance.Cursor;
+        }
+    }
+
     private void Update()
     {
         ResetFrameState();
