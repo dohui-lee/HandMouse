@@ -3,29 +3,40 @@ using UnityEngine;
 using UnityEngine.UI;
 
 /// <summary>
-/// Exact-BoneId based multi-cursor comparison.
+/// Exact-BoneId based control-point cursor with clutch and two operation modes.
 /// 
-/// Same skeleton reading style as OVRBodyExactJointVisualizer:
+/// Skeleton reading follows OVRBodyExactJointVisualizer style:
 /// - LateUpdate()
 /// - bodySkeleton.IsInitialized check
 /// - bodySkeleton.Bones null/count check
 /// - foreach bodySkeleton.Bones
 /// - if (bone.Id == targetId) return bone.Transform
 /// 
-/// This version:
-/// - No keyboard input.
-/// - Uses MouseManager.Instance.Cursor / TargetWindow when available.
-/// - Uses LegacyRuntime.ttf instead of Arial.ttf.
-/// - Creates world-space spheres for Palm, MCP center, Wrist, and combined control points.
-/// - Creates multiple real UI cursors under targetWindow and moves them simultaneously.
+/// Operation modes:
+/// 1) RealCursor
+///    - Moves the actual cursorRect.
+///    - Use this when you want the cursor to select UI directly.
 /// 
-/// Public methods:
-/// - ResetComparison()
+/// 2) CloneComparison
+///    - Instantiates separate UI cursors for each control-point mode.
+///    - Use this when you want to compare Palm/MCP/Wrist/etc. visually.
+/// 
+/// Clutch:
+/// - When clutch is active, cursor(s) move.
+/// - When clutch is released, cursor(s) stop.
+/// - On the next clutch start, current control point is used as the new reference,
+///   so the cursor does not jump.
+/// 
+/// No keyboard input.
+/// Public methods for XR/UI/gesture events:
+/// - SetOperationModeRealCursor()
+/// - SetOperationModeCloneComparison()
+/// - SetExternalClutchActive(bool)
+/// - ResetCursorState()
 /// - ClearAllTrails()
-/// - SetShowAllModes(bool)
-/// - SetModeVisible(CursorMode, bool)
+/// - SetRealCursorMode(...)
 /// </summary>
-public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : MonoBehaviour
+public class OVRControlPointCursorWithClutchModes : MonoBehaviour
 {
     public enum BodySide
     {
@@ -33,7 +44,13 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         Right
     }
 
-    public enum CursorMode
+    public enum OperationMode
+    {
+        RealCursor,
+        CloneComparison
+    }
+
+    public enum ControlPointMode
     {
         PalmOnly,
         McpOnly,
@@ -44,9 +61,9 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         PalmMcpWrist
     }
 
-    private class ModeCursor
+    private class CursorState
     {
-        public CursorMode mode;
+        public ControlPointMode mode;
         public string label;
         public Color color;
 
@@ -75,16 +92,59 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     public RectTransform targetWindow;
     public RectTransform cursorRect;
 
-    [Tooltip("Start/LateUpdate에서 MouseManager.Instance.Cursor / TargetWindow를 자동으로 읽어옵니다.")]
+    [Tooltip("MouseManager.Instance.Cursor / TargetWindow를 자동으로 읽어옵니다.")]
     public bool useMouseManagerReferences = true;
+
+    [Header("Operation Mode")]
+    public OperationMode operationMode = OperationMode.RealCursor;
+
+    [Tooltip("RealCursor mode에서 실제 cursorRect가 어떤 control point로 움직일지 선택")]
+    public ControlPointMode realCursorMode = ControlPointMode.PalmOnly;
+
+    [Tooltip("CloneComparison mode에서도 실제 cursorRect를 같이 움직일지. 보통 false 추천.")]
+    public bool moveRealCursorAlsoInCloneMode = false;
 
     [Header("Which Hand")]
     public BodySide side = BodySide.Right;
 
-    [Header("Modes To Show")]
-    [Tooltip("true면 아래 개별 toggle과 상관없이 모든 mode cursor를 생성/표시합니다.")]
-    public bool showAllModes = true;
+    [Header("Clutch")]
+    [Tooltip("true면 clutch gesture가 active일 때만 cursor movement가 발생합니다.")]
+    public bool useClutchGesture = true;
 
+    [Tooltip("테스트용. true면 손 모양과 무관하게 clutch active.")]
+    public bool debugForceClutchActive = false;
+
+    [Tooltip("외부 XR input / gesture event에서 clutch를 직접 제어할 때 사용")]
+    public bool externalClutchActive = false;
+
+    [Tooltip("true면 distance 기반 grab-like gesture와 externalClutchActive 둘 중 하나만 active여도 clutch active.")]
+    public bool combineExternalAndGestureClutch = true;
+
+    [Range(0f, 1f)] public float clutchEnterScore = 0.55f;
+    [Range(0f, 1f)] public float clutchExitScore = 0.35f;
+
+    public float perFingerClosedDistance = 0.070f;
+    public float fingerOpenDistance = 0.120f;
+
+    [Range(1, 4)]
+    public int minClosedFingersForClutch = 2;
+
+    [Tooltip("T2I tap과 충돌하면 false 추천")]
+    public bool includeIndexInClutch = false;
+    public bool includeMiddleInClutch = true;
+    public bool includeRingInClutch = true;
+    public bool includeLittleInClutch = true;
+
+    [Header("Control Point")]
+    [Tooltip("true 추천. Metacarpal은 wrist 쪽에 몰릴 수 있어서 실제 knuckle/MCP 위치에 가까운 Proximal bone 사용")]
+    public bool useProximalBonesAsMcp = true;
+
+    public float palmWeight = 0.35f;
+    public float mcpCenterWeight = 0.45f;
+    public float wristWeight = 0.20f;
+
+    [Header("Clone Modes To Show")]
+    public bool showAllModes = true;
     public bool showPalmOnly = true;
     public bool showMcpOnly = true;
     public bool showWristOnly = true;
@@ -93,11 +153,6 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     public bool showMcpWrist = true;
     public bool showPalmMcpWrist = true;
 
-    [Header("Weights")]
-    public float palmWeight = 0.35f;
-    public float mcpCenterWeight = 0.45f;
-    public float wristWeight = 0.20f;
-
     [Header("Movement Plane")]
     [Tooltip("비워두면 Camera 기준 수평 평면 사용")]
     public Transform surfacePlaneTransform;
@@ -105,8 +160,8 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     [Tooltip("바닥/책상 평면이면 false 추천. 수직 보드면 true.")]
     public bool useSurfaceLocalYForCursorUp = false;
 
-    [Tooltip("true면 reset 시점의 axis를 고정합니다.")]
-    public bool freezeAxesOnReset = true;
+    [Tooltip("true면 clutch 시작/reset 시점의 axis를 고정합니다. false면 매 frame axis를 다시 계산합니다.")]
+    public bool freezeAxesOnClutchStart = true;
 
     public bool invertX = false;
     public bool invertY = false;
@@ -115,7 +170,7 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     public float pixelsPerMeterX = 7500f;
     public float pixelsPerMeterY = 7500f;
 
-    [Tooltip("비교용이면 낮게. 0~0.0001 추천.")]
+    [Tooltip("원 궤적/raw 비교는 0~0.00005 추천")]
     public float radialDeadzoneMeters = 0.00005f;
 
     public bool useSoftDeadzone = true;
@@ -127,17 +182,11 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     public float controlPointSmoothing = 35f;
     public float cursorSmoothing = 100f;
 
-    [Header("Cursor Visual")]
-    [Tooltip("기존 cursorRect의 sprite/type/size를 복사합니다. 색 차이를 확실히 보려면 false 추천.")]
+    [Header("Cursor Visual - Clone Mode")]
     public bool copyVisualFromCursorRect = false;
-
     public Vector2 fallbackCursorSize = new Vector2(34f, 34f);
-
-    [Tooltip("처음 cursor들을 가로로 벌려놓습니다.")]
-    public bool offsetCursorsAtStart = true;
-
+    public bool offsetCloneCursorsAtStart = true;
     public float startOffsetStepPixels = 60f;
-
     public bool showLabels = true;
     public int labelFontSize = 14;
 
@@ -148,31 +197,23 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     public int maxTrailDotsPerCursor = 80;
     [Range(0f, 1f)] public float trailAlpha = 0.35f;
 
-    [Header("Knuckle Source")]
-    [Tooltip("true 추천. Metacarpal은 wrist 쪽에 몰려 보일 수 있어서, 실제 손가락 knuckle/MCP 위치에 가까운 Proximal bone을 사용합니다.")]
-    public bool useProximalBonesAsMcp = true;
-
     [Header("World Markers")]
     public bool showWorldMarkers = true;
-
-    [Tooltip("Bone visualizer처럼 실제 palm/wrist/MCP/control point 위치에 sphere 생성")]
     public float sphereScale = 0.025f;
-
     public bool showPalmSphere = true;
     public bool showMcpSphere = true;
     public bool showWristSphere = true;
-    public bool showPalmMcpSphere = true;
-    public bool showPalmWristSphere = true;
-    public bool showMcpWristSphere = true;
-    public bool showPalmMcpWristSphere = true;
+    public bool showRealControlPointSphere = true;
 
     [Header("Debug")]
     public bool logStatus = true;
     public float logInterval = 1.0f;
     public bool logMovement = false;
 
-    private readonly List<ModeCursor> modeCursors = new List<ModeCursor>();
+    private readonly List<CursorState> cloneCursors = new List<CursorState>();
     private readonly Dictionary<string, GameObject> worldMarkers = new Dictionary<string, GameObject>();
+
+    private CursorState realCursorState = new CursorState();
 
     private Transform palmTransform;
     private Transform wristTransform;
@@ -181,6 +222,11 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     private Transform middleMcpTransform;
     private Transform ringMcpTransform;
     private Transform littleMcpTransform;
+
+    private Transform indexTipTransform;
+    private Transform middleTipTransform;
+    private Transform ringTipTransform;
+    private Transform littleTipTransform;
 
     private string palmBoneName = "NULL";
     private string wristBoneName = "NULL";
@@ -198,10 +244,24 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     private Vector3 axisY;
     private Vector3 axisNormal;
 
-    private bool cursorsCreated = false;
+    private bool cloneCursorsCreated = false;
     private bool initialized = false;
-    private float nextLogTime = 0f;
 
+    private bool isClutchActive = false;
+    private bool gestureClutchActive = false;
+    private bool clutchDownThisFrame = false;
+    private bool clutchUpThisFrame = false;
+
+    private float clutchScore = 0f;
+    private int closedFingerCount = 0;
+    private int availableFingerCount = 0;
+
+    private float indexDistance = -1f;
+    private float middleDistance = -1f;
+    private float ringDistance = -1f;
+    private float littleDistance = -1f;
+
+    private float nextLogTime = 0f;
     private Font cachedBuiltinFont;
 
     private void Awake()
@@ -213,11 +273,12 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     private void Start()
     {
         TryReadMouseManagerReferences();
+        InitializeRealCursorState();
 
         if (targetWindow != null)
         {
-            CreateModeCursorsIfNeeded();
-            LayoutCursorsAtStartPositions();
+            CreateCloneCursorsIfNeeded();
+            LayoutCloneCursorsAtStartPositions();
         }
         else
         {
@@ -227,6 +288,9 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
 
     private void LateUpdate()
     {
+        clutchDownThisFrame = false;
+        clutchUpThisFrame = false;
+
         TryReadMouseManagerReferences();
 
         if (targetWindow == null)
@@ -235,7 +299,14 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
             return;
         }
 
-        CreateModeCursorsIfNeeded();
+        if (cursorRect == null)
+        {
+            LogEverySecond("cursorRect is NULL.");
+            return;
+        }
+
+        CreateCloneCursorsIfNeeded();
+        EnsureRealCursorReference();
 
         if (bodySkeleton == null)
         {
@@ -266,22 +337,47 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         }
 
         ComputeBasePoints();
+        UpdateClutchState();
         UpdateWorldMarkers(true);
 
+        ApplyOperationModeVisibility();
+
         if (!initialized)
-            ResetComparison();
+            ResetCursorState();
 
         if (!initialized)
             return;
 
-        if (!freezeAxesOnReset)
+        if (!isClutchActive)
+        {
+            EndAllCursorMovement();
+
+            if (logStatus && Time.time >= nextLogTime)
+            {
+                Debug.Log(BuildStatus("waiting for clutch / mouse lifted"));
+                nextLogTime = Time.time + Mathf.Max(0.01f, logInterval);
+            }
+
+            return;
+        }
+
+        if (clutchDownThisFrame)
+        {
+            BeginAllCursorMovement();
+        }
+
+        if (!freezeAxesOnClutchStart)
             SetAxes();
 
-        UpdateAllModeCursors();
+        if (operationMode == OperationMode.RealCursor || moveRealCursorAlsoInCloneMode)
+            UpdateRealCursor();
+
+        if (operationMode == OperationMode.CloneComparison)
+            UpdateAllCloneCursors();
 
         if (logStatus && Time.time >= nextLogTime)
         {
-            Debug.Log(BuildStatus("moving / exact-bone multi cursor"));
+            Debug.Log(BuildStatus("moving / clutch active"));
             nextLogTime = Time.time + Mathf.Max(0.01f, logInterval);
         }
     }
@@ -300,15 +396,81 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         }
     }
 
-    public void ResetComparison()
+    private void InitializeRealCursorState()
     {
-        if (targetWindow == null)
+        realCursorState.mode = realCursorMode;
+        realCursorState.label = "RealCursor";
+        realCursorState.color = new Color(1f, 1f, 1f, 1f);
+        realCursorState.rect = cursorRect;
+
+        if (cursorRect != null)
         {
-            LogEverySecond("Cannot reset: targetWindow is NULL.");
-            return;
+            realCursorState.currentCursorPos = cursorRect.anchoredPosition;
+            realCursorState.targetCursorPos = realCursorState.currentCursorPos;
+        }
+    }
+
+    private void EnsureRealCursorReference()
+    {
+        if (realCursorState.rect != cursorRect)
+        {
+            realCursorState.rect = cursorRect;
+            realCursorState.currentCursorPos = cursorRect != null ? cursorRect.anchoredPosition : Vector2.zero;
+            realCursorState.targetCursorPos = realCursorState.currentCursorPos;
+            realCursorState.hasFilteredControlPoint = false;
+            realCursorState.hasPreviousControlPoint = false;
         }
 
-        CreateModeCursorsIfNeeded();
+        realCursorState.mode = realCursorMode;
+    }
+
+    public void SetOperationModeRealCursor()
+    {
+        operationMode = OperationMode.RealCursor;
+        ResetCursorState();
+        ApplyOperationModeVisibility();
+    }
+
+    public void SetOperationModeCloneComparison()
+    {
+        operationMode = OperationMode.CloneComparison;
+        ResetCursorState();
+        ApplyOperationModeVisibility();
+    }
+
+    public void SetExternalClutchActive(bool active)
+    {
+        externalClutchActive = active;
+    }
+
+    public void SetRealCursorMode(ControlPointMode mode)
+    {
+        realCursorMode = mode;
+        ResetCursorState();
+    }
+
+    public void SetRealCursorModePalmOnly()
+    {
+        SetRealCursorMode(ControlPointMode.PalmOnly);
+    }
+
+    public void SetRealCursorModePalmMcp()
+    {
+        SetRealCursorMode(ControlPointMode.PalmMcp);
+    }
+
+    public void SetRealCursorModePalmMcpWrist()
+    {
+        SetRealCursorMode(ControlPointMode.PalmMcpWrist);
+    }
+
+    public void ResetCursorState()
+    {
+        if (targetWindow == null || cursorRect == null)
+        {
+            LogEverySecond("Cannot reset: targetWindow or cursorRect is NULL.");
+            return;
+        }
 
         if (bodySkeleton == null || !bodySkeleton.IsInitialized || bodySkeleton.Bones == null || bodySkeleton.Bones.Count == 0)
         {
@@ -327,19 +489,94 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         ComputeBasePoints();
         SetAxes();
 
-        for (int i = 0; i < modeCursors.Count; i++)
+        InitializeRealCursorForCurrentPosition();
+        ResetCloneCursorStates();
+
+        initialized = true;
+
+        if (logStatus)
+            Debug.Log(BuildStatus("reset / initialized"));
+    }
+
+    public void ClearAllTrails()
+    {
+        ClearTrail(realCursorState);
+
+        for (int i = 0; i < cloneCursors.Count; i++)
+            ClearTrail(cloneCursors[i]);
+    }
+
+    public void SetShowAllModes(bool value)
+    {
+        showAllModes = value;
+        ApplyOperationModeVisibility();
+    }
+
+    public void SetModeVisible(ControlPointMode mode, bool visible)
+    {
+        switch (mode)
         {
-            ModeCursor c = modeCursors[i];
-            bool visible = IsModeVisible(c.mode);
+            case ControlPointMode.PalmOnly:
+                showPalmOnly = visible;
+                break;
+
+            case ControlPointMode.McpOnly:
+                showMcpOnly = visible;
+                break;
+
+            case ControlPointMode.WristOnly:
+                showWristOnly = visible;
+                break;
+
+            case ControlPointMode.PalmMcp:
+                showPalmMcp = visible;
+                break;
+
+            case ControlPointMode.PalmWrist:
+                showPalmWrist = visible;
+                break;
+
+            case ControlPointMode.McpWrist:
+                showMcpWrist = visible;
+                break;
+
+            case ControlPointMode.PalmMcpWrist:
+                showPalmMcpWrist = visible;
+                break;
+        }
+
+        ApplyOperationModeVisibility();
+    }
+
+    private void InitializeRealCursorForCurrentPosition()
+    {
+        EnsureRealCursorReference();
+
+        realCursorState.currentCursorPos = cursorRect.anchoredPosition;
+        realCursorState.targetCursorPos = realCursorState.currentCursorPos;
+
+        realCursorState.rawControlPoint = ComputeControlPoint(realCursorMode);
+        realCursorState.filteredControlPoint = realCursorState.rawControlPoint;
+        realCursorState.previousFilteredControlPoint = realCursorState.filteredControlPoint;
+
+        realCursorState.hasFilteredControlPoint = true;
+        realCursorState.hasPreviousControlPoint = true;
+    }
+
+    private void ResetCloneCursorStates()
+    {
+        CreateCloneCursorsIfNeeded();
+
+        for (int i = 0; i < cloneCursors.Count; i++)
+        {
+            CursorState c = cloneCursors[i];
+            bool visible = operationMode == OperationMode.CloneComparison && IsModeVisible(c.mode);
 
             if (c.rect != null)
                 c.rect.gameObject.SetActive(visible);
 
             if (c.labelText != null)
                 c.labelText.gameObject.SetActive(visible && showLabels);
-
-            if (!visible)
-                continue;
 
             c.currentCursorPos = GetStartPosition(c.mode);
             c.targetCursorPos = c.currentCursorPos;
@@ -350,81 +587,73 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
             c.hasFilteredControlPoint = true;
             c.hasPreviousControlPoint = true;
 
-            c.rect.anchoredPosition = c.currentCursorPos;
-            c.rect.SetAsLastSibling();
+            if (c.rect != null)
+            {
+                c.rect.anchoredPosition = c.currentCursorPos;
+                c.rect.SetAsLastSibling();
+            }
 
             ClearTrail(c);
 
-            if (showTrails)
+            if (visible && showTrails)
                 AddTrailDot(c);
         }
-
-        initialized = true;
-
-        if (logStatus)
-            Debug.Log(BuildStatus("reset / initialized"));
     }
 
-    public void ClearAllTrails()
+    private void BeginAllCursorMovement()
     {
-        for (int i = 0; i < modeCursors.Count; i++)
-            ClearTrail(modeCursors[i]);
-    }
+        SetAxes();
 
-    public void SetShowAllModes(bool value)
-    {
-        showAllModes = value;
-        ApplyModeVisibility();
-    }
+        InitializeRealCursorForCurrentPosition();
 
-    public void SetModeVisible(CursorMode mode, bool visible)
-    {
-        switch (mode)
+        for (int i = 0; i < cloneCursors.Count; i++)
         {
-            case CursorMode.PalmOnly:
-                showPalmOnly = visible;
-                break;
+            CursorState c = cloneCursors[i];
 
-            case CursorMode.McpOnly:
-                showMcpOnly = visible;
-                break;
+            c.rawControlPoint = ComputeControlPoint(c.mode);
+            c.filteredControlPoint = c.rawControlPoint;
+            c.previousFilteredControlPoint = c.filteredControlPoint;
 
-            case CursorMode.WristOnly:
-                showWristOnly = visible;
-                break;
-
-            case CursorMode.PalmMcp:
-                showPalmMcp = visible;
-                break;
-
-            case CursorMode.PalmWrist:
-                showPalmWrist = visible;
-                break;
-
-            case CursorMode.McpWrist:
-                showMcpWrist = visible;
-                break;
-
-            case CursorMode.PalmMcpWrist:
-                showPalmMcpWrist = visible;
-                break;
-        }
-
-        ApplyModeVisibility();
-    }
-
-    private void ApplyModeVisibility()
-    {
-        for (int i = 0; i < modeCursors.Count; i++)
-        {
-            ModeCursor c = modeCursors[i];
-            bool visible = IsModeVisible(c.mode);
+            c.hasFilteredControlPoint = true;
+            c.hasPreviousControlPoint = true;
 
             if (c.rect != null)
+            {
+                c.currentCursorPos = c.rect.anchoredPosition;
+                c.targetCursorPos = c.currentCursorPos;
+            }
+        }
+    }
+
+    private void EndAllCursorMovement()
+    {
+        realCursorState.hasPreviousControlPoint = false;
+
+        for (int i = 0; i < cloneCursors.Count; i++)
+            cloneCursors[i].hasPreviousControlPoint = false;
+    }
+
+    private void ApplyOperationModeVisibility()
+    {
+        bool showClone = operationMode == OperationMode.CloneComparison;
+
+        for (int i = 0; i < cloneCursors.Count; i++)
+        {
+            CursorState c = cloneCursors[i];
+            bool visible = showClone && IsModeVisible(c.mode);
+
+            if (c.rect != null && c.rect.gameObject.activeSelf != visible)
                 c.rect.gameObject.SetActive(visible);
 
-            if (c.labelText != null)
+            if (c.labelText != null && c.labelText.gameObject.activeSelf != (visible && showLabels))
                 c.labelText.gameObject.SetActive(visible && showLabels);
+        }
+
+        if (cursorRect != null)
+        {
+            // Real cursor should remain available because UI selection systems may depend on it.
+            cursorRect.gameObject.SetActive(true);
+            cursorRect.SetAsLastSibling();
         }
     }
 
@@ -449,6 +678,11 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
                 ringMcpTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_RightHandRingMetacarpal, out ringMcpBoneName);
                 littleMcpTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_RightHandLittleMetacarpal, out littleMcpBoneName);
             }
+
+            indexTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_RightHandIndexTip, out _);
+            middleTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_RightHandMiddleTip, out _);
+            ringTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_RightHandRingTip, out _);
+            littleTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_RightHandLittleTip, out _);
         }
         else
         {
@@ -469,6 +703,11 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
                 ringMcpTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_LeftHandRingMetacarpal, out ringMcpBoneName);
                 littleMcpTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_LeftHandLittleMetacarpal, out littleMcpBoneName);
             }
+
+            indexTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_LeftHandIndexTip, out _);
+            middleTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_LeftHandMiddleTip, out _);
+            ringTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_LeftHandRingTip, out _);
+            littleTipTransform = FindBoneTransform(OVRSkeleton.BoneId.Body_LeftHandLittleTip, out _);
         }
     }
 
@@ -522,7 +761,7 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         count++;
     }
 
-    private Vector3 ComputeControlPoint(CursorMode mode)
+    private Vector3 ComputeControlPoint(ControlPointMode mode)
     {
         bool hasMcp = availableMcpCount > 0;
         bool hasWrist = wristTransform != null;
@@ -532,25 +771,25 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
 
         switch (mode)
         {
-            case CursorMode.PalmOnly:
+            case ControlPointMode.PalmOnly:
                 return palmPos;
 
-            case CursorMode.McpOnly:
+            case ControlPointMode.McpOnly:
                 return mcp;
 
-            case CursorMode.WristOnly:
+            case ControlPointMode.WristOnly:
                 return wrist;
 
-            case CursorMode.PalmMcp:
+            case ControlPointMode.PalmMcp:
                 return WeightedAverage(palmPos, palmWeight, mcp, mcpCenterWeight);
 
-            case CursorMode.PalmWrist:
+            case ControlPointMode.PalmWrist:
                 return WeightedAverage(palmPos, palmWeight, wrist, wristWeight);
 
-            case CursorMode.McpWrist:
+            case ControlPointMode.McpWrist:
                 return WeightedAverage(mcp, mcpCenterWeight, wrist, wristWeight);
 
-            case CursorMode.PalmMcpWrist:
+            case ControlPointMode.PalmMcpWrist:
             default:
                 return WeightedAverage3(palmPos, palmWeight, mcp, mcpCenterWeight, wrist, wristWeight);
         }
@@ -566,6 +805,99 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
     {
         float total = Mathf.Max(0.00001f, aw + bw + cw);
         return (a * aw + b * bw + c * cw) / total;
+    }
+
+    private void UpdateClutchState()
+    {
+        bool previous = isClutchActive;
+
+        if (debugForceClutchActive)
+        {
+            gestureClutchActive = true;
+            clutchScore = 1f;
+            closedFingerCount = 4;
+            availableFingerCount = 4;
+        }
+        else if (!useClutchGesture)
+        {
+            gestureClutchActive = true;
+            clutchScore = 1f;
+            closedFingerCount = 0;
+            availableFingerCount = 0;
+        }
+        else
+        {
+            UpdateDistanceBasedClutchGesture();
+        }
+
+        if (combineExternalAndGestureClutch)
+            isClutchActive = externalClutchActive || gestureClutchActive;
+        else
+            isClutchActive = externalClutchActive;
+
+        clutchDownThisFrame = !previous && isClutchActive;
+        clutchUpThisFrame = previous && !isClutchActive;
+    }
+
+    private void UpdateDistanceBasedClutchGesture()
+    {
+        availableFingerCount = 0;
+        closedFingerCount = 0;
+        clutchScore = 0f;
+
+        float scoreSum = 0f;
+
+        indexDistance = -1f;
+        middleDistance = -1f;
+        ringDistance = -1f;
+        littleDistance = -1f;
+
+        if (includeIndexInClutch)
+            AccumulateFingerScore(indexTipTransform, ref indexDistance, ref scoreSum);
+
+        if (includeMiddleInClutch)
+            AccumulateFingerScore(middleTipTransform, ref middleDistance, ref scoreSum);
+
+        if (includeRingInClutch)
+            AccumulateFingerScore(ringTipTransform, ref ringDistance, ref scoreSum);
+
+        if (includeLittleInClutch)
+            AccumulateFingerScore(littleTipTransform, ref littleDistance, ref scoreSum);
+
+        clutchScore = availableFingerCount > 0 ? scoreSum / availableFingerCount : 0f;
+
+        bool shouldEnter =
+            !gestureClutchActive &&
+            clutchScore >= clutchEnterScore &&
+            closedFingerCount >= minClosedFingersForClutch;
+
+        bool shouldExit =
+            gestureClutchActive &&
+            (clutchScore <= clutchExitScore || closedFingerCount < minClosedFingersForClutch);
+
+        if (shouldEnter)
+            gestureClutchActive = true;
+        else if (shouldExit)
+            gestureClutchActive = false;
+    }
+
+    private void AccumulateFingerScore(Transform fingerTip, ref float distanceStorage, ref float scoreSum)
+    {
+        if (palmTransform == null || fingerTip == null)
+            return;
+
+        float distance = Vector3.Distance(fingerTip.position, palmTransform.position);
+        distanceStorage = distance;
+
+        availableFingerCount++;
+
+        float denom = Mathf.Max(0.00001f, fingerOpenDistance - perFingerClosedDistance);
+        float fingerScore = Mathf.Clamp01((fingerOpenDistance - distance) / denom);
+
+        scoreSum += fingerScore;
+
+        if (distance <= perFingerClosedDistance)
+            closedFingerCount++;
     }
 
     private void SetAxes()
@@ -613,11 +945,22 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
             axisY = -axisY;
     }
 
-    private void UpdateAllModeCursors()
+    private void UpdateRealCursor()
     {
-        for (int i = 0; i < modeCursors.Count; i++)
+        if (realCursorState.rect == null)
+            return;
+
+        realCursorState.mode = realCursorMode;
+        UpdateSingleCursor(realCursorState, true);
+        realCursorState.rect.SetAsLastSibling();
+    }
+
+    private void UpdateAllCloneCursors()
+    {
+        for (int i = 0; i < cloneCursors.Count; i++)
         {
-            ModeCursor c = modeCursors[i];
+            CursorState c = cloneCursors[i];
+
             bool visible = IsModeVisible(c.mode);
 
             if (c.rect != null && c.rect.gameObject.activeSelf != visible)
@@ -629,11 +972,11 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
             if (!visible)
                 continue;
 
-            UpdateSingleModeCursor(c);
+            UpdateSingleCursor(c, false);
         }
     }
 
-    private void UpdateSingleModeCursor(ModeCursor c)
+    private void UpdateSingleCursor(CursorState c, bool isRealCursor)
     {
         c.rawControlPoint = ComputeControlPoint(c.mode);
 
@@ -692,7 +1035,7 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         }
 
         if (logMovement)
-            Debug.Log($"[OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle] {c.label} deltaPixels={deltaPixels} pos={c.currentCursorPos}");
+            Debug.Log($"[OVRControlPointCursorWithClutchModes] {(isRealCursor ? "REAL" : c.label)} deltaPixels={deltaPixels} pos={c.currentCursorPos}");
     }
 
     private Vector2 ApplyHardDeadzone(Vector2 delta, float deadzoneMeters)
@@ -728,33 +1071,33 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         return delta * scale;
     }
 
-    private void CreateModeCursorsIfNeeded()
+    private void CreateCloneCursorsIfNeeded()
     {
-        if (cursorsCreated)
+        if (cloneCursorsCreated)
             return;
 
         if (targetWindow == null)
             return;
 
-        modeCursors.Clear();
+        cloneCursors.Clear();
 
-        AddModeCursor(CursorMode.PalmOnly, "Palm", new Color(1f, 0.1f, 1f, 0.95f));
-        AddModeCursor(CursorMode.McpOnly, "MCP", new Color(0.1f, 0.9f, 1f, 0.95f));
-        AddModeCursor(CursorMode.WristOnly, "Wrist", new Color(0.2f, 1f, 0.2f, 0.95f));
-        AddModeCursor(CursorMode.PalmMcp, "Palm+MCP", new Color(1f, 0.8f, 0.1f, 0.95f));
-        AddModeCursor(CursorMode.PalmWrist, "Palm+Wrist", new Color(0.7f, 0.5f, 1f, 0.95f));
-        AddModeCursor(CursorMode.McpWrist, "MCP+Wrist", new Color(0.4f, 1f, 0.7f, 0.95f));
-        AddModeCursor(CursorMode.PalmMcpWrist, "P+M+W", new Color(1f, 0.35f, 0.1f, 0.95f));
+        AddCloneCursor(ControlPointMode.PalmOnly, "Palm", new Color(1f, 0.1f, 1f, 0.95f));
+        AddCloneCursor(ControlPointMode.McpOnly, "MCP", new Color(0.1f, 0.9f, 1f, 0.95f));
+        AddCloneCursor(ControlPointMode.WristOnly, "Wrist", new Color(0.2f, 1f, 0.2f, 0.95f));
+        AddCloneCursor(ControlPointMode.PalmMcp, "Palm+MCP", new Color(1f, 0.8f, 0.1f, 0.95f));
+        AddCloneCursor(ControlPointMode.PalmWrist, "Palm+Wrist", new Color(0.7f, 0.5f, 1f, 0.95f));
+        AddCloneCursor(ControlPointMode.McpWrist, "MCP+Wrist", new Color(0.4f, 1f, 0.7f, 0.95f));
+        AddCloneCursor(ControlPointMode.PalmMcpWrist, "P+M+W", new Color(1f, 0.35f, 0.1f, 0.95f));
 
-        cursorsCreated = true;
+        cloneCursorsCreated = true;
 
         if (logStatus)
-            Debug.Log($"[OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle] Created mode cursors: {modeCursors.Count}");
+            Debug.Log($"[OVRControlPointCursorWithClutchModes] Created clone cursors: {cloneCursors.Count}");
     }
 
-    private void AddModeCursor(CursorMode mode, string label, Color color)
+    private void AddCloneCursor(ControlPointMode mode, string label, Color color)
     {
-        GameObject obj = new GameObject("EXACT_MULTI_CURSOR_" + label);
+        GameObject obj = new GameObject("CLUTCH_MODE_CURSOR_" + label);
         obj.transform.SetParent(targetWindow, false);
 
         RectTransform rect = obj.AddComponent<RectTransform>();
@@ -796,7 +1139,7 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         if (showLabels)
             labelText = CreateLabel(rect, label, color);
 
-        ModeCursor c = new ModeCursor();
+        CursorState c = new CursorState();
         c.mode = mode;
         c.label = label;
         c.color = color;
@@ -804,11 +1147,11 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         c.image = image;
         c.labelText = labelText;
 
-        bool visible = IsModeVisible(mode);
+        bool visible = operationMode == OperationMode.CloneComparison && IsModeVisible(mode);
         obj.SetActive(visible);
         obj.transform.SetAsLastSibling();
 
-        modeCursors.Add(c);
+        cloneCursors.Add(c);
     }
 
     private Text CreateLabel(RectTransform parent, string value, Color color)
@@ -843,13 +1186,13 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         return cachedBuiltinFont;
     }
 
-    private void LayoutCursorsAtStartPositions()
+    private void LayoutCloneCursorsAtStartPositions()
     {
-        for (int i = 0; i < modeCursors.Count; i++)
+        for (int i = 0; i < cloneCursors.Count; i++)
         {
-            ModeCursor c = modeCursors[i];
+            CursorState c = cloneCursors[i];
 
-            bool visible = IsModeVisible(c.mode);
+            bool visible = operationMode == OperationMode.CloneComparison && IsModeVisible(c.mode);
             c.currentCursorPos = GetStartPosition(c.mode);
             c.targetCursorPos = c.currentCursorPos;
 
@@ -864,20 +1207,20 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         }
     }
 
-    private Vector2 GetStartPosition(CursorMode mode)
+    private Vector2 GetStartPosition(ControlPointMode mode)
     {
-        if (!offsetCursorsAtStart)
+        if (!offsetCloneCursorsAtStart)
             return Vector2.zero;
 
-        CursorMode[] order =
+        ControlPointMode[] order =
         {
-            CursorMode.PalmOnly,
-            CursorMode.McpOnly,
-            CursorMode.WristOnly,
-            CursorMode.PalmMcp,
-            CursorMode.PalmWrist,
-            CursorMode.McpWrist,
-            CursorMode.PalmMcpWrist
+            ControlPointMode.PalmOnly,
+            ControlPointMode.McpOnly,
+            ControlPointMode.WristOnly,
+            ControlPointMode.PalmMcp,
+            ControlPointMode.PalmWrist,
+            ControlPointMode.McpWrist,
+            ControlPointMode.PalmMcpWrist
         };
 
         int visibleIndex = 0;
@@ -900,32 +1243,32 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         return new Vector2(centered * startOffsetStepPixels, 0f);
     }
 
-    private bool IsModeVisible(CursorMode mode)
+    private bool IsModeVisible(ControlPointMode mode)
     {
         if (showAllModes)
             return true;
 
         switch (mode)
         {
-            case CursorMode.PalmOnly:
+            case ControlPointMode.PalmOnly:
                 return showPalmOnly;
 
-            case CursorMode.McpOnly:
+            case ControlPointMode.McpOnly:
                 return showMcpOnly;
 
-            case CursorMode.WristOnly:
+            case ControlPointMode.WristOnly:
                 return showWristOnly;
 
-            case CursorMode.PalmMcp:
+            case ControlPointMode.PalmMcp:
                 return showPalmMcp;
 
-            case CursorMode.PalmWrist:
+            case ControlPointMode.PalmWrist:
                 return showPalmWrist;
 
-            case CursorMode.McpWrist:
+            case ControlPointMode.McpWrist:
                 return showMcpWrist;
 
-            case CursorMode.PalmMcpWrist:
+            case ControlPointMode.PalmMcpWrist:
                 return showPalmMcpWrist;
 
             default:
@@ -963,7 +1306,7 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         return pos;
     }
 
-    private void AddTrailDot(ModeCursor c)
+    private void AddTrailDot(CursorState c)
     {
         if (!showTrails || c.rect == null)
             return;
@@ -997,9 +1340,12 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
 
         if (c.rect != null)
             c.rect.SetAsLastSibling();
+
+        if (cursorRect != null)
+            cursorRect.SetAsLastSibling();
     }
 
-    private void ClearTrail(ModeCursor c)
+    private void ClearTrail(CursorState c)
     {
         for (int i = 0; i < c.trailDots.Count; i++)
         {
@@ -1021,11 +1367,7 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         UpdateWorldMarker("Palm", palmPos, new Color(1f, 0.1f, 1f, 1f), showPalmSphere && palmTransform != null);
         UpdateWorldMarker(useProximalBonesAsMcp ? "Knuckle_Center" : "Metacarpal_Center", mcpCenter, new Color(0.1f, 0.9f, 1f, 1f), showMcpSphere && availableMcpCount > 0);
         UpdateWorldMarker("Wrist", wristPos, new Color(0.2f, 1f, 0.2f, 1f), showWristSphere && wristTransform != null);
-
-        UpdateWorldMarker("Palm_MCP", ComputeControlPoint(CursorMode.PalmMcp), new Color(1f, 0.8f, 0.1f, 1f), showPalmMcpSphere && availableMcpCount > 0);
-        UpdateWorldMarker("Palm_Wrist", ComputeControlPoint(CursorMode.PalmWrist), new Color(0.7f, 0.5f, 1f, 1f), showPalmWristSphere && wristTransform != null);
-        UpdateWorldMarker("MCP_Wrist", ComputeControlPoint(CursorMode.McpWrist), new Color(0.4f, 1f, 0.7f, 1f), showMcpWristSphere && availableMcpCount > 0 && wristTransform != null);
-        UpdateWorldMarker("Palm_MCP_Wrist", ComputeControlPoint(CursorMode.PalmMcpWrist), new Color(1f, 0.35f, 0.1f, 1f), showPalmMcpWristSphere && availableMcpCount > 0 && wristTransform != null);
+        UpdateWorldMarker("Real_Control_Point", ComputeControlPoint(realCursorMode), new Color(1f, 0.8f, 0.1f, 1f), showRealControlPointSphere);
     }
 
     private void UpdateWorldMarker(string key, Vector3 position, Color color, bool active)
@@ -1048,13 +1390,14 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
             return existing;
 
         GameObject marker = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-        marker.name = "EXACT_CONTROL_POINT_MARKER_" + key;
+        marker.name = "CLUTCH_CONTROL_POINT_MARKER_" + key;
 
         Collider col = marker.GetComponent<Collider>();
         if (col != null)
             Destroy(col);
 
         Renderer renderer = marker.GetComponent<Renderer>();
+
         if (renderer != null)
         {
             Shader shader = Shader.Find("Sprites/Default");
@@ -1087,22 +1430,12 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
         }
     }
 
-    private void LogEverySecond(string msg)
-    {
-        if (!logStatus)
-            return;
-
-        if (Time.time >= nextLogTime)
-        {
-            Debug.LogWarning("[OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle] " + msg + "\n" + BuildStatus("status"));
-            nextLogTime = Time.time + Mathf.Max(0.01f, logInterval);
-        }
-    }
-
     private string BuildStatus(string header)
     {
-        return "[OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle]\n"
+        return "[OVRControlPointCursorWithClutchModes]\n"
             + $"State: {header}\n"
+            + $"OperationMode: {operationMode}\n"
+            + $"RealCursorMode: {realCursorMode}\n"
             + $"bodySkeleton: {(bodySkeleton != null ? bodySkeleton.gameObject.name : "NULL")}\n"
             + $"Skeleton initialized: {(bodySkeleton != null && bodySkeleton.IsInitialized)}\n"
             + $"Bone count: {(bodySkeleton != null && bodySkeleton.Bones != null ? bodySkeleton.Bones.Count : 0)}\n"
@@ -1111,9 +1444,29 @@ public class OVRExactBoneMultiCursorController_NoKeyboard_ProximalKnuckle : Mono
             + "MCP source: " + (useProximalBonesAsMcp ? "Proximal/knuckle" : "Metacarpal/wrist-side") + "\n"
             + $"MCP bones: {indexMcpBoneName} | {middleMcpBoneName} | {ringMcpBoneName} | {littleMcpBoneName}\n"
             + $"Available MCP: {availableMcpCount}\n"
+            + $"Clutch Active: {isClutchActive} / gesture={gestureClutchActive} / external={externalClutchActive}\n"
+            + $"Clutch Score: {clutchScore:F2}, closed={closedFingerCount}/{availableFingerCount}\n"
+            + $"Finger Dist I/M/R/L: {DistanceText(indexDistance)} / {DistanceText(middleDistance)} / {DistanceText(ringDistance)} / {DistanceText(littleDistance)}\n"
             + $"TargetWindow: {(targetWindow != null ? targetWindow.name : "NULL")}\n"
-            + $"Cursor count: {modeCursors.Count}\n"
+            + $"Clone cursor count: {cloneCursors.Count}\n"
             + $"Initialized: {initialized}\n";
+    }
+
+    private void LogEverySecond(string msg)
+    {
+        if (!logStatus)
+            return;
+
+        if (Time.time >= nextLogTime)
+        {
+            Debug.LogWarning("[OVRControlPointCursorWithClutchModes] " + msg + "\n" + BuildStatus("status"));
+            nextLogTime = Time.time + Mathf.Max(0.01f, logInterval);
+        }
+    }
+
+    private string DistanceText(float d)
+    {
+        return d < 0f ? "NULL" : $"{d:F3}m";
     }
 
     private Vector3 SafeNormalize(Vector3 v, Vector3 fallback)

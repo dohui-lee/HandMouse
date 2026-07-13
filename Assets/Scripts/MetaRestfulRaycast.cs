@@ -8,10 +8,10 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
 {
     public enum RayMode
     {
-        UpperArmPalm = 0,        // 기존 SP 대체: UpperArm -> Palm
-        OffsetUpperArmPalm = 1,  // 기존 OSP 대체: UpperArm -> Palm + offset
-        WristPalm = 2,           // WP: WristTwist -> Palm
-        JointAmplified = 3       // JAR: ArmLower -> WristTwist + WristTwist -> Palm
+        UpperArmPalm = 0,
+        OffsetUpperArmPalm = 1,
+        WristPalm = 2,
+        JointAmplified = 3
     }
 
     public enum BodySide
@@ -23,12 +23,39 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
     [Header("Required")]
     public OVRSkeleton bodySkeleton;
 
+    [Header("OVR Pinch Click")]
+    public bool activateWithOVRPinch = true;
+
+    [Tooltip("RightHandAnchor / LeftHandAnchor 등에 붙은 OVRHand")]
+    public OVRHand ovrHand;
+
+    public bool requirePinchTracked = true;
+    public bool requirePinchDataValid = true;
+    public bool requirePinchHighConfidence = false;
+
+    public OVRHand.HandFinger pinchFinger = OVRHand.HandFinger.Index;
+
+    [Tooltip("true면 GetFingerPinchStrength threshold로 pinch 판정, false면 GetFingerIsPinching 사용")]
+    public bool usePinchStrengthThreshold = false;
+
+    [Range(0f, 1f)]
+    public float pinchEnterThreshold = 0.70f;
+
+    [Range(0f, 1f)]
+    public float pinchExitThreshold = 0.45f;
+
+    [Tooltip("pinch false가 이 시간 이상 유지되어야 다음 입력 가능")]
+    public float stablePinchReleaseDelay = 0.15f;
+
+    [Tooltip("pinch click 연속 실행 방지")]
+    public float pinchActivationCooldown = 0.25f;
+
     [Header("Microgesture Event Source")]
     [Tooltip("OVRBuiltInMicrogestureEvent 컴포넌트. 비워두면 자동으로 찾습니다.")]
     public OVRBuiltInMicrogestureEvent microgestureEvent;
 
     [Tooltip("켜면 microgestureEvent.MicrogestureDetected에 자동으로 listener를 등록합니다.")]
-    public bool autoSubscribeMicrogestureEvent = true;
+    public bool autoSubscribeMicrogestureEvent = false;
 
     [Tooltip("microgestureEvent가 비어 있으면 scene에서 자동으로 찾습니다.")]
     public bool autoFindMicrogestureEvent = true;
@@ -51,10 +78,7 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
     public float rayLength = 6.0f;
     public float rayStartOffset = 0.03f;
 
-    [Tooltip("최종 ray 두께")]
     public float finalRayWidth = 0.0025f;
-
-    [Tooltip("helper line 두께")]
     public float helperLineWidth = 0.0012f;
 
     public bool showHelperLines = true;
@@ -67,7 +91,6 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
     public float wristGain = 0.2f;
 
     [Header("Offset UpperArm-Palm")]
-    public KeyCode calibrateOffsetKey = KeyCode.C;
     public bool autoCalibrateOffsetOnStart = false;
 
     [Header("Smoothing")]
@@ -93,19 +116,15 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
 
     public bool autoFindGraphicRaycasters = true;
 
-    [Tooltip("Canvas worldCamera를 eventCamera로 매 프레임 강제 지정합니다. Galaxy XR에서 잘되던 방식과 동일.")]
+    [Tooltip("Canvas worldCamera를 eventCamera로 매 프레임 강제 지정합니다.")]
     public bool forceCanvasWorldCamera = true;
 
     [Header("Click")]
-    [Tooltip("Microgesture click 연속 입력 방지")]
+    [Tooltip("Ray click 연속 입력 방지")]
     public float clickCooldown = 0.15f;
 
-    [Tooltip("ToggleGroup 선택용이면 false 추천. 일반 체크박스 toggle이면 true.")]
-    public bool toggleInsteadOfSetOn = false;
-
-    [Tooltip("키보드 테스트용. Space를 microgesture event처럼 처리")]
-    public bool allowKeyboardClick = true;
-    public KeyCode keyboardClickKey = KeyCode.Space;
+    [Tooltip("Study1 Toggle target이면 true. active toggle을 true에서 false로 바꿔야 다음 target으로 넘어감.")]
+    public bool toggleInsteadOfSetOn = true;
 
     [Header("Hover Behavior")]
     [Tooltip("켜면 hit된 UI에 pointerEnter / pointerExit event를 보냅니다. 디버깅 중 헷갈리면 false.")]
@@ -192,6 +211,16 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
 
     private bool microgestureListenerBound = false;
 
+    private bool pinchDetectionReady = false;
+    private bool currentPinching = false;
+    private bool previousPinching = false;
+    private bool pinchLocked = false;
+    private bool waitingForStablePinchRelease = false;
+
+    private float currentPinchStrength = 0f;
+    private float noPinchStartTime = -999f;
+    private float lastPinchActivationTime = -999f;
+
     private readonly List<RaycastResult> uiRaycastResults = new List<RaycastResult>();
 
     private void Awake()
@@ -231,21 +260,16 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         SendPointerExitToCurrentHover();
         ClearUIState();
         clickRequested = false;
+        ForceRearmPinch();
     }
 
     private void Start()
     {
-        // microgestureEvent가 Awake 이후에 생겼거나 Inspector 연결이 늦게 되었을 때 대비.
         TryBindMicrogestureEvent();
     }
 
     private void LateUpdate()
     {
-        if (allowKeyboardClick && Input.GetKeyDown(keyboardClickKey))
-        {
-            RegisterMicrogestureClick("Keyboard");
-        }
-
         ResetUIFrameState();
 
         if (!IsSkeletonReady())
@@ -263,9 +287,6 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         UpdateRoleMarkers();
 
         if (autoCalibrateOffsetOnStart && !offsetCalibrated)
-            CalibrateOffsetUpperArmPalmToForward();
-
-        if (Input.GetKeyDown(calibrateOffsetKey))
             CalibrateOffsetUpperArmPalmToForward();
 
         if (!HasRequiredJointsForCurrentMode())
@@ -314,15 +335,14 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         UpdateUIHover();
 
         Vector3 visualEnd = currentRayEnd;
+
         if (stopRayAtUIHit && hitUIGraphic)
             visualEnd = canvasWorldHitPoint;
 
         DrawMainAndHelperLines(currentRayStart, visualEnd);
 
-        // 핵심:
-        // OVRBuiltInMicrogestureEvent.MicrogestureDetected가 Invoke되면 clickRequested=true만 저장됨.
-        // 여기서 raycast를 먼저 끝낸 뒤, 현재 hit UI를 직접 Toggle/Button 처리.
-        // hit가 없으면 request를 소비하고 버리므로, 나중에 UI 안으로 들어갔다고 자동 click되지 않음.
+        UpdateOVRPinchClick();
+
         if (clickRequested)
         {
             ClickCurrentHitUI(requestedGestureName);
@@ -343,6 +363,7 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
                 $"resolvedUI = {resolvedHitUIName}\n" +
                 $"toggle     = {hitToggleName}\n" +
                 $"button     = {hitButtonName}\n" +
+                $"pinch      = {currentPinching}, locked={pinchLocked}, ready={pinchDetectionReady}, strength={currentPinchStrength:F2}\n" +
                 $"lastClick  = {lastClickResult}"
             );
 
@@ -350,6 +371,125 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         }
 
         UpdateDebugText();
+    }
+
+    private void UpdateOVRPinchClick()
+    {
+        if (!activateWithOVRPinch)
+            return;
+
+        if (ovrHand == null)
+        {
+            status += "\nOVRHand is NULL for pinch click.";
+            previousPinching = currentPinching;
+            return;
+        }
+
+        bool tracked = ovrHand.IsTracked;
+        bool dataValid = ovrHand.IsDataValid;
+        bool highConfidence = ovrHand.IsDataHighConfidence;
+
+        pinchDetectionReady =
+            (!requirePinchTracked || tracked) &&
+            (!requirePinchDataValid || dataValid) &&
+            (!requirePinchHighConfidence || highConfidence);
+
+        currentPinchStrength = ovrHand.GetFingerPinchStrength(pinchFinger);
+        currentPinching = ReadOVRPinchState();
+
+        if (!pinchDetectionReady)
+        {
+            HandleOVRPinchInactive("Pinch detection not ready");
+            previousPinching = currentPinching;
+            return;
+        }
+
+        if (currentPinching)
+            HandleOVRPinchActive();
+        else
+            HandleOVRPinchInactive("No pinch");
+
+        previousPinching = currentPinching;
+    }
+
+    private bool ReadOVRPinchState()
+    {
+        if (ovrHand == null)
+            return false;
+
+        if (!usePinchStrengthThreshold)
+            return ovrHand.GetFingerIsPinching(pinchFinger);
+
+        if (previousPinching || pinchLocked)
+            return currentPinchStrength >= pinchExitThreshold;
+
+        return currentPinchStrength >= pinchEnterThreshold;
+    }
+
+    private void HandleOVRPinchActive()
+    {
+        noPinchStartTime = -999f;
+        waitingForStablePinchRelease = false;
+
+        if (pinchLocked)
+        {
+            status += $"\nPinch locked. Holding {pinchFinger}, strength={currentPinchStrength:F2}";
+            return;
+        }
+
+        if (Time.time - lastPinchActivationTime < pinchActivationCooldown)
+        {
+            status += $"\nPinch blocked by cooldown. strength={currentPinchStrength:F2}";
+            return;
+        }
+
+        bool pinchStartedThisFrame = currentPinching && !previousPinching;
+
+        if (!pinchStartedThisFrame)
+            return;
+
+        pinchLocked = true;
+        lastPinchActivationTime = Time.time;
+
+        ClickCurrentHitUI($"{pinchFinger} Pinch");
+    }
+
+    private void HandleOVRPinchInactive(string reason)
+    {
+        if (!pinchLocked)
+        {
+            status += "\nPinch idle. " + reason;
+            return;
+        }
+
+        if (noPinchStartTime < 0f)
+        {
+            noPinchStartTime = Time.time;
+            waitingForStablePinchRelease = true;
+        }
+
+        float elapsed = Time.time - noPinchStartTime;
+
+        if (elapsed < stablePinchReleaseDelay)
+        {
+            status += $"\nWaiting stable pinch release: {elapsed:F2}/{stablePinchReleaseDelay:F2}";
+            return;
+        }
+
+        pinchLocked = false;
+        waitingForStablePinchRelease = false;
+        noPinchStartTime = -999f;
+
+        status += "\nPinch released / rearmed.";
+    }
+
+    public void ForceRearmPinch()
+    {
+        pinchLocked = false;
+        waitingForStablePinchRelease = false;
+        noPinchStartTime = -999f;
+        currentPinching = false;
+        previousPinching = false;
     }
 
     private void TryBindMicrogestureEvent()
@@ -383,7 +523,6 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         microgestureListenerBound = false;
     }
 
-    // Inspector에서 MicrogestureDetected에 직접 연결해도 됨.
     public void OnMicrogestureDetectedString(string gestureName)
     {
         if (string.IsNullOrEmpty(gestureName))
@@ -809,7 +948,6 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         Debug.Log("[OVRRestfulRaycastMicrogestureClickV4] " + lastClickResult);
     }
 
-    // RayModeToggleGroup의 UnityEvent<int>에 연결
     public void SetModeFromToggleIndex(int index)
     {
         if (index < 0 || index > 3)
@@ -1036,7 +1174,11 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
             return;
         }
 
-        upperArmPalmOffset = Quaternion.FromToRotation(upperArmPalmDirection.normalized, targetForward.normalized);
+        upperArmPalmOffset = Quaternion.FromToRotation(
+            upperArmPalmDirection.normalized,
+            targetForward.normalized
+        );
+
         offsetCalibrated = true;
 
         Debug.Log("[OVRRestfulRaycastMicrogestureClickV4] Offset UpperArm-Palm calibrated.");
@@ -1283,6 +1425,7 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
         if (hmdOrCamera != null)
         {
             eventCamera = hmdOrCamera.GetComponent<Camera>();
+
             if (eventCamera != null)
                 return;
         }
@@ -1313,6 +1456,17 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
             $"Side: {side}\n" +
             $"Skeleton Ready: {IsSkeletonReady()}\n\n" +
 
+            $"OVRHand: {(ovrHand != null ? ovrHand.name : "NULL")}\n" +
+            $"Activate With OVR Pinch: {activateWithOVRPinch}\n" +
+            $"Pinch Ready: {pinchDetectionReady}\n" +
+            $"Pinch Finger: {pinchFinger}\n" +
+            $"Use Strength Threshold: {usePinchStrengthThreshold}\n" +
+            $"Pinch Strength: {currentPinchStrength:F2}\n" +
+            $"Current Pinching: {currentPinching}\n" +
+            $"Previous Pinching: {previousPinching}\n" +
+            $"Pinch Locked: {pinchLocked}\n" +
+            $"Waiting Release: {waitingForStablePinchRelease}\n\n" +
+
             $"Microgesture Event: {(microgestureEvent != null ? microgestureEvent.name : "NULL")}\n" +
             $"Auto Subscribe: {autoSubscribeMicrogestureEvent}\n" +
             $"Listener Bound: {microgestureListenerBound}\n" +
@@ -1337,6 +1491,7 @@ public class OVRRestfulRaycastMicrogestureClickV4 : MonoBehaviour
             $"Resolved Button: {hitButtonName}\n" +
             $"Resolved ScrollRect: {hitScrollRectName}\n\n" +
 
+            $"Toggle Instead Of SetOn: {toggleInsteadOfSetOn}\n" +
             $"Canvas Distance: {canvasDistance:F3}\n" +
             $"Screen Point: {screenPoint}\n" +
             $"World Hit Point: {canvasWorldHitPoint}\n\n" +
